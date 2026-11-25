@@ -308,7 +308,7 @@ class VICall {
 
   set callKitUUID(String? uuid) {
     _callKitUUID = uuid?.toUpperCase();
-    if (Platform.isIOS) {
+    if (!kIsWeb && Platform.isIOS) {
       _channel.invokeMethod<void>('Call.setCallKitUUID',
           <String, dynamic>{'callId': _callId, 'uuid': _callKitUUID});
     }

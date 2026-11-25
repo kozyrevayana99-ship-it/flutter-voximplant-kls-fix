@@ -64,14 +64,17 @@ class VIClient {
         .listen(_connectionEventListener);
 
     Map<String, dynamic> platformConfig = {};
-    if (Platform.isAndroid) {
+    if (kIsWeb) {
+      platformConfig['forceRelayTraffic'] = clientConfig.forceRelayTraffic;
+    }
+    if (!kIsWeb && Platform.isAndroid) {
       platformConfig['bundleId'] = clientConfig.bundleId;
       platformConfig['enableDebugLogging'] = clientConfig.enableDebugLogging;
       platformConfig['enableLogcatLogging'] = clientConfig.enableLogcatLogging;
       platformConfig['audioFocusMode'] = clientConfig.audioFocusMode.index;
       platformConfig['forceRelayTraffic'] = clientConfig.forceRelayTraffic;
     }
-    if (Platform.isIOS) {
+    if (!kIsWeb && Platform.isIOS) {
       platformConfig['bundleId'] = clientConfig.bundleId;
       platformConfig['logLevel'] = clientConfig.logLevel.index;
       platformConfig['forceRelayTraffic'] = clientConfig.forceRelayTraffic;

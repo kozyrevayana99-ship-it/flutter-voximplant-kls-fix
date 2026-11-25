@@ -70,7 +70,9 @@ class _VIVideoViewState extends State<VIVideoView> {
   @override
   Widget build(BuildContext context) {
     var id = _textureId;
-    return id != null ? Texture(textureId: id) : Container();
+    if (id == null) return Container();
+    if (kIsWeb) return HtmlElementView(viewType: 'voximplant-renderer-$id');
+    return Texture(textureId: id);
   }
 }
 

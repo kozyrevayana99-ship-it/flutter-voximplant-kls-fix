@@ -52,7 +52,7 @@ class Voximplant {
       EventChannel('plugins.voximplant.com/logs');
 
   Voximplant.private() {
-    if (Platform.isIOS) {
+    if (!kIsWeb && Platform.isIOS) {
       _logsEventChannel
           .receiveBroadcastStream('logs')
           .listen(_logsEventListener);
@@ -80,7 +80,7 @@ class Voximplant {
     required String fileName,
     int fileSizeLimit = 2097152,
   }) async {
-    if (Platform.isAndroid) {
+    if (!kIsWeb && Platform.isAndroid) {
       try {
         await _channel.invokeMethod('Logger.configureFileLogger', {
           'path': path,

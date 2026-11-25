@@ -21,6 +21,8 @@ jobs:
             target: android
           - os: macos-15
             target: ios
+          - os: ubuntu-24.04
+            target: web
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -40,11 +42,13 @@ jobs:
         run: |
           flutter pub get --no-example
           flutter test --no-pub test/video_view_lifecycle_test.dart
+      - name: Test browser adapter behavior
+        run: node test/web_adapter_test.cjs
       - name: Create a disposable probe app
         shell: bash
         run: |
           flutter --version
-          flutter create --platforms android,ios --project-name voximplant_bridge_probe --org com.example .ci_probe
+          flutter create --platforms android,ios,web --project-name voximplant_bridge_probe --org com.example .ci_probe
           python3 .github/scripts/add_probe_dependency.py
       - name: Resolve the probe dependencies
         working-directory: .ci_probe
@@ -57,3 +61,7 @@ jobs:
         if: matrix.target == 'ios'
         working-directory: .ci_probe
         run: flutter build ios --simulator --no-codesign
+      - name: Build browser bridge
+        if: matrix.target == 'web'
+        working-directory: .ci_probe
+        run: flutter build web --release

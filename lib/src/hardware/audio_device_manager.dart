@@ -171,7 +171,7 @@ class VIAudioDeviceManager {
   /// Should be called in CXProviderDelegate.performStartCallAction and
   /// CXProviderDelegate.performAnswerCallAction.
   Future<void> callKitConfigureAudioSession() async {
-    if (Platform.isIOS) {
+    if (!kIsWeb && Platform.isIOS) {
       await _channel.invokeMethod('AudioDevice.callKitConfigureAudioSession');
     } else {
       _VILog._w('callKitConfigureAudioSession: invalid call for platform');
@@ -185,7 +185,7 @@ class VIAudioDeviceManager {
   ///
   /// Should be called if CallKit becomes disabled.
   Future<void> callKitReleaseAudioSession() async {
-    if (Platform.isIOS) {
+    if (!kIsWeb && Platform.isIOS) {
       await _channel.invokeMethod('AudioDevice.callKitReleaseAudioSession');
     } else {
       _VILog._w('callKitReleaseAudioSession: invalid call for platform');
@@ -199,7 +199,7 @@ class VIAudioDeviceManager {
   ///
   /// Should be called in CXProviderDelegate.didActivateAudioSession.
   Future<void> callKitStartAudio() async {
-    if (Platform.isIOS) {
+    if (!kIsWeb && Platform.isIOS) {
       await _channel.invokeMethod('AudioDevice.callKitStartAudioSession');
     } else {
       _VILog._w('callKitStartAudio: invalid call for platform');
@@ -213,7 +213,7 @@ class VIAudioDeviceManager {
   ///
   /// Should be called in CXProviderDelegate.didDeactivateAudioSession.
   Future<void> callKitStopAudio() async {
-    if (Platform.isIOS) {
+    if (!kIsWeb && Platform.isIOS) {
       await _channel.invokeMethod('AudioDevice.callKitStopAudio');
     } else {
       _VILog._w('callKitStopAudio: invalid call for platform');
