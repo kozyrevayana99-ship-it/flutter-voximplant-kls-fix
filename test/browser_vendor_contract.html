@@ -11,12 +11,26 @@
  check('deprecated attachRecordingDevice returns undefined',returned===undefined);
  try { const microphone=await c.attachRecordingDevice(); microphone.enabled=true; check('old adapter failure reproduced',false); }
  catch(error){check('old adapter failure reproduced',error instanceof TypeError,error.name);}
- const ac=new AudioContext(),dest=ac.createMediaStreamDestination(),track=dest.stream.getAudioTracks()[0];
- c.audioMediaTrackTransform=t=>{t.enabled=false;return t;};
- check('public audio transform preserves disabled microphone track',c.audioMediaTrackTransform(track)===track&&!track.enabled);
+ const ac=new AudioContext(),dest=ac.createMediaStreamDestination();
+ const vendor=await (await fetch('../assets/web/voximplant.min.js')).text();
+ const method=vendor.slice(vendor.indexOf('updateSenderTrackTransformers(){'),vendor.indexOf('manageLayers(e){'));
+ async function pipeline(returnsSameTrack) {
+   const track=dest.stream.getAudioTracks()[0].clone();
+   c.audioMediaTrackTransform=t=>{t.enabled=false;return returnsSameTrack?t:undefined;};
+   const transceiver={sender:{track,replaceTrack:async next=>{transceiver.sender.track=next;}}};
+   const actual=new Function('p','C','T','f','return ({'+method+'})')(
+     {Client:{getInstance:()=>c}},{default:V.Hardware},new Map(),{MediaRendererKind:V.MediaRendererKind});
+   actual.updateSenderTrackTransformers.call({_call:{id:()=>'local-test-only'},impl:{getTransceivers:()=>[transceiver]}});
+   await new Promise(resolve=>setTimeout(resolve,0));
+   let overflow=false;try {void transceiver.sender.track.label;}catch(e){overflow=e instanceof RangeError;}
+   const disabled=!transceiver.sender.track.enabled;track.stop();return {overflow,disabled};
+ }
+ const previous=await pipeline(true),fixed=await pipeline(false);
+ check('actual vendor pipeline reproduces kls4 label recursion',previous.overflow);
+ check('fixed pipeline keeps real MediaStreamTrack label readable and microphone disabled',!fixed.overflow&&fixed.disabled);
+ dest.stream.getTracks().forEach(track=>track.stop());await ac.close();
  check('SDK client state uses string values',typeof c.getClientState()==='string',c.getClientState());
  check('real automatic video disable reason',V.MediaRenderDisablingReason.Automatic==='automatic');
- track.stop();await ac.close();
  window.probeResults=results; document.getElementById('result').textContent=JSON.stringify(results,null,2);
 })().catch(error=>{document.getElementById('result').textContent=error.name+': '+error.message;});
 </script>

@@ -16,7 +16,10 @@
       const state = [...calls.values()].find(item => !item.closed);
       track.enabled = state ? state.audioEnabled : nextAudio;
       localAudioTracks.set(track, state);
-      return track;
+      // No replacement is needed. The pinned SDK treats a falsy result as
+      // keeping its own track. Returning the same track causes its label
+      // forwarding getter to reference itself and overflow the call stack.
+      return undefined;
     };
     audioTransformInstalled = true;
   }
@@ -396,6 +399,19 @@
           ERROR_INVALID_CALL: 'Вызов уже завершён', ERROR_WEB_STATE: 'Неизвестное состояние подключения',
           ERROR_INVALID_ARGUMENTS: 'Видеопоток недоступен', ERROR_WEB_UNSUPPORTED: 'Функция недоступна в браузере'
         };
+        const authMethods = ['Client.login', 'Client.loginWithToken', 'Client.loginWithKey', 'Client.requestOneTimeKey', 'Client.tokenRefresh'];
+        const authCodes = {401: ['ERROR_INVALID_PASSWORD', 'Сервис эфиров отклонил ключ входа (401)'],
+          402: ['ERROR_MAU_ACCESS_DENIED', 'Сервис эфиров ограничил вход (402)'],
+          403: ['ERROR_ACCOUNT_FROZEN', 'Учётная запись эфиров заблокирована (403)'],
+          404: ['ERROR_INVALID_USERNAME', 'Пользователь эфиров не найден (404)'],
+          409: ['ERROR_NETWORK_ISSUES', 'Соединение прервано во время входа (409)'],
+          491: ['ERROR_INVALID_STATE', 'Повторный вход начат до завершения предыдущего (491)'],
+          500: ['ERROR_INTERNAL', 'Внутренняя ошибка сервиса эфиров (500)'],
+          701: ['ERROR_TOKEN_EXPIRED', 'Истёк ключ входа в эфир (701)']};
+        if (authMethods.includes(method) && Object.prototype.hasOwnProperty.call(authCodes, error && error.code)) {
+          const [code, message] = authCodes[error.code];
+          return JSON.stringify({error: {code, message}});
+        }
         let code = Object.prototype.hasOwnProperty.call(known, error && error.code) ? error.code : null;
         let message = code ? known[code] : null;
         const mediaErrors = {

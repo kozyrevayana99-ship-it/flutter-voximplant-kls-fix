@@ -95,6 +95,18 @@ async function test(name,body){await body();console.log('PASS '+name);count++;}
   await test('actual bundled deprecated API returns void, not a microphone track',async()=>{
     let callback='not called';assert.equal(vendorAttach(value=>{callback=value;}),undefined);assert.equal(callback,null);
   });
+  await test('actual vendor sender pipeline keeps the SDK-owned audio label readable',async()=>{
+    const f=fixture();await f.invoke('Client.setWebMediaIntent',{sendAudio:false});await f.invoke('Client.call',{conference:true});
+    const track={id:'audio-track',kind:'audio',label:'Synthetic microphone',enabled:true,readyState:'live'};
+    const transceiver={sender:{track,replaceTrack:async next=>{transceiver.sender.track=next;}}};
+    const method=vendor.slice(vendor.indexOf('updateSenderTrackTransformers(){'),vendor.indexOf('manageLayers(e){'));
+    const pipeline=new Function('p','C','T','f','return ({'+method+'})')(
+      {Client:{getInstance:()=>f.sdk}},{default:{StreamManager:{get:()=>({_getScreenSharing:()=>[],updateLocalVideo(){}})}}},new Map(),{MediaRendererKind:{Video:'video'}});
+    pipeline.updateSenderTrackTransformers.call({_call:{},impl:{getTransceivers:()=>[transceiver]}});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.doesNotThrow(()=>transceiver.sender.track.label);
+    assert.equal(transceiver.sender.track.label,'Synthetic microphone');assert.equal(transceiver.sender.track.enabled,false);
+  });
   await test('authentication preserves tokens and conference custom data',async()=>{
     const f=fixture();await f.invoke('Client.initClient',{});await f.invoke('Client.connect',{node:'Node3'});
     const auth=await f.invoke('Client.loginWithToken',{username:'user',token:'test'});
@@ -161,6 +173,12 @@ async function test(name,body){await body();console.log('PASS '+name);count++;}
     await assert.rejects(f.invoke('Client.call',{conference:true}),e=>e.code==='ERROR_WEB_CALL_CREATE'&&!JSON.stringify(e).includes('secret'));
     f.sdk.callConference=()=>{const e=new Error('secret');e.name='NotAllowedError';throw e;};
     await assert.rejects(f.invoke('Client.call',{conference:true}),e=>e.code==='ERROR_WEB_MEDIA_PERMISSION');
+  });
+  await test('actual rejected auth codes preserve token fallback and safe failure details',async()=>{
+    const f=fixture();f.sdk.loginWithOneTimeKey=async()=>{throw {code:401,token:'secret'};};
+    await assert.rejects(f.invoke('Client.loginWithKey',{}),e=>e.code==='ERROR_INVALID_PASSWORD'&&e.message.includes('401')&&!JSON.stringify(e).includes('secret'));
+    f.sdk.loginWithToken=async()=>{throw {code:701,token:'secret'};};
+    await assert.rejects(f.invoke('Client.loginWithToken',{}),e=>e.code==='ERROR_TOKEN_EXPIRED');
   });
   await test('new calls keep their own microphone choice after old call cleanup',async()=>{
     const f=fixture();await f.invoke('Client.setWebMediaIntent',{sendAudio:false});await f.invoke('Client.call',{conference:true});

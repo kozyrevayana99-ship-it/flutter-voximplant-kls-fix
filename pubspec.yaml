@@ -1,6 +1,6 @@
 name: flutter_voximplant
 description: Voximplant plugin for embedding voice and video communication into Flutter applications.
-version: 3.18.0+kls.4-web.fix
+version: 3.18.0+kls.5-web.lifecycle.fix
 homepage: https://voximplant.com
 repository: https://github.com/voximplant/flutter_voximplant
 
