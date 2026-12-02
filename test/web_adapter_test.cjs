@@ -2,7 +2,14 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const bridge = fs.readFileSync(path.join(__dirname, '../assets/web/kls_voximplant_bridge.js'), 'utf8');
+const bridge = fs.readFileSync(process.env.KLS_BRIDGE || path.join(__dirname, '../assets/web/kls_voximplant_bridge.js'), 'utf8');
+const vendor = fs.readFileSync(path.join(__dirname, '../assets/web/voximplant.min.js'), 'utf8');
+const attachBody = vendor.match(/attachRecordingDevice\(e,t\)\{(.+?)\}detachRecordingDevice\(/);
+assert.ok(attachBody, 'Review the actual runtime contract when upgrading the bundled SDK');
+// Execute the vendor method itself, not the misleading Promise<Track> signature.
+const vendorAttach = new Function('_', 'return function(e,t){'+attachBody[1]+'}')( {
+  LogManager:{get:()=>({writeMessage(){}})},LogCategory:{CLIENT:0},LogLevel:{ERROR:0}
+});
 
 class Emitter {
   constructor() {this.handlers = new Map();}
@@ -42,10 +49,11 @@ function fixture() {
     constructor() {super(); this.id='peer'; this.userName='peer-user'; this.displayName='Тест'; this.place=1; this.mediaRenderers=[];}
   }
   class Call extends Emitter {
+    fire(name, event = {}) {if (name === 'Connected' || name === 'ICECompleted') this.ready = true; super.fire(name,event);}
     id() {return 'test-call';}
     getEndpoints() {return [];}
-    muteMicrophone() {commands.push(['mute']);}
-    unmuteMicrophone() {commands.push(['unmute']);}
+    muteMicrophone() {if (!this.ready) throw new TypeError('peerConnection is undefined'); commands.push(['mute']);}
+    unmuteMicrophone() {if (!this.ready) throw new TypeError('peerConnection is undefined'); commands.push(['unmute']);}
     async sendVideo(enabled) {commands.push(['sendVideo',enabled]);}
     hangup() {this.fire('Disconnected', {headers: {}});}
     sendMessage(text) {commands.push(['message',text]);}
@@ -55,13 +63,21 @@ function fixture() {
   const sdkConfig = {};
   sdk.config = () => sdkConfig;
   sdk.getClientState = () => state;
+  sdk.setTestState = value => {state=value;};
   sdk.init = async args => {commands.push(['init', args]);};
   sdk.connect = async () => {state=2;}; sdk.disconnect = async () => {state=0; sdk.fire('ConnectionClosed');};
   sdk.loginWithToken = async () => {state=5;return {result:true, displayName:'Яна', tokens:{accessToken:'test',accessExpire:10,refreshToken:'test',refreshExpire:20}};};
   sdk.tokenRefresh = async (u,t) => {commands.push(['refresh',u,t]);return {result:true,tokens:{accessToken:'new'}};};
-  sdk.attachRecordingDevice = async () => ({enabled: true});
+  // The actual bundled 4.15.0-3039 runtime returns void, despite its .d.ts.
+  sdk.attachRecordingDevice = (...args) => {commands.push(['deprecatedAttach']);return vendorAttach(...args);};
+  sdk.makeAudioTrack = () => {
+    const track = {kind:'audio',enabled:true,readyState:'live'};
+    if (sdk.audioMediaTrackTransform) sdk.audioMediaTrackTransform(track);
+    return track;
+  };
   sdk.detachRecordingDevice = () => commands.push(['detachMic']);
   sdk.callConference = args => {commands.push(['conference',args]);sdk.lastCall = new Call();return sdk.lastCall;};
+  sdk.call = sdk.callConference;
   const sandbox = {document:{body,createElement:tag=>new Element(tag),querySelectorAll:()=>elements.filter(e=>!e.removed && ['video','audio'].includes(e.tagName))},
     VoxImplant:{getInstance:()=>sdk,Events:events,CallEvents:events,EndpointEvents:events,
       ConnectionNode:{NODE_3:'NODE_3'},Hardware:{StreamManager:{get:()=>streamManager},
@@ -76,6 +92,9 @@ function fixture() {
 let count=0;
 async function test(name,body){await body();console.log('PASS '+name);count++;}
 (async()=>{
+  await test('actual bundled deprecated API returns void, not a microphone track',async()=>{
+    let callback='not called';assert.equal(vendorAttach(value=>{callback=value;}),undefined);assert.equal(callback,null);
+  });
   await test('authentication preserves tokens and conference custom data',async()=>{
     const f=fixture();await f.invoke('Client.initClient',{});await f.invoke('Client.connect',{node:'Node3'});
     const auth=await f.invoke('Client.loginWithToken',{username:'user',token:'test'});
@@ -86,6 +105,9 @@ async function test(name,body){await body();console.log('PASS '+name);count++;}
   await test('muted prejoin microphone stays muted before call events',async()=>{
     const f=fixture();await f.invoke('Client.setWebMediaIntent',{sendAudio:false});
     await f.invoke('Client.call',{number:'room',conference:true});
+    const track = f.sdk.makeAudioTrack(); assert.equal(track.enabled,false);
+    assert.ok(!f.commands.some(x=>x[0]==='mute'));
+    f.sdk.lastCall.fire('Connected');
     assert.equal(f.commands.at(-1)[0],'mute');
     await f.invoke('Call.sendAudioForCall',{callId:'test-call',enable:true});
     assert.equal(f.commands.at(-1)[0],'unmute');
@@ -96,6 +118,55 @@ async function test(name,body){await body();console.log('PASS '+name);count++;}
     await f.invoke('Client.call',{number:'room',conference:true});
     const params=f.commands.find(x=>x[0]==='defaultVideo')[1];
     assert.equal(params.frameWidth,360);assert.equal(params.facingMode,false);
+  });
+  await test('all microphone/camera prejoin combinations create calls without deprecated attach',async()=>{
+    for (const microphone of [false,true]) for (const video of [false,true]) {
+      const f=fixture();await f.invoke('Client.setWebMediaIntent',{sendAudio:microphone});
+      await f.invoke('Client.call',{number:'room',conference:true,sendVideo:video,receiveVideo:true});
+      assert.equal(f.commands.find(x=>x[0]==='conference')[1].video.sendVideo,video);
+      assert.equal(f.sdk.makeAudioTrack().enabled,microphone);
+      assert.ok(!f.commands.some(x=>x[0]==='deprecatedAttach'));
+      f.sdk.lastCall.fire('Connected');
+      assert.equal(f.commands.at(-1)[0],microphone?'unmute':'mute');
+    }
+  });
+  await test('latest microphone choice is applied while asynchronous call setup is pending',async()=>{
+    const f=fixture();await f.invoke('Client.setWebMediaIntent',{sendAudio:false});
+    await f.invoke('Client.call',{number:'room',conference:true});const track=f.sdk.makeAudioTrack();
+    await f.invoke('Call.sendAudioForCall',{callId:'test-call',enable:true});assert.equal(track.enabled,true);
+    await f.invoke('Call.sendAudioForCall',{callId:'test-call',enable:false});assert.equal(track.enabled,false);
+    f.sdk.lastCall.fire('Connected');assert.equal(f.commands.at(-1)[0],'mute');
+  });
+  await test('reconnected signaling does not claim media recovered before ICE completes',async()=>{
+    const f=fixture();await f.invoke('Client.call',{number:'room',conference:true});f.sdk.lastCall.fire('Connected');
+    f.sdk.fire('Reconnecting');f.sdk.fire('Reconnecting');f.sdk.setTestState('LOGGED_IN');f.sdk.fire('Reconnected');
+    let events=f.received.map(x=>x.data.event);
+    assert.equal(events.filter(x=>x==='callReconnecting').length,1);
+    assert.ok(!events.includes('callReconnected'));
+    await f.invoke('Call.sendAudioForCall',{callId:'test-call',enable:false});
+    f.sdk.lastCall.fire('ICECompleted');f.sdk.lastCall.fire('ICECompleted');
+    events=f.received.map(x=>x.data.event);
+    assert.equal(events.filter(x=>x==='callReconnected').length,1);
+    assert.equal(f.commands.at(-1)[0],'mute');
+  });
+  await test('reconnected before login remains Connected and closed calls cannot revive',async()=>{
+    const f=fixture();f.sdk.setTestState('CONNECTED');f.sdk.fire('Reconnected');
+    assert.equal(f.received.at(-1).data.event,'connectionEstablished');
+    await f.invoke('Client.call',{number:'room',conference:true});const old=f.sdk.lastCall;
+    old.fire('Connected');f.sdk.fire('Reconnecting');old.hangup();old.fire('ICECompleted');old.fire('Connected');
+    assert.ok(!f.received.some(x=>x.data.event==='callReconnected'));
+  });
+  await test('errors identify the failing stage without disclosing raw SDK details',async()=>{
+    const f=fixture();f.sdk.callConference=()=>{throw new TypeError('secret token in URL');};
+    await assert.rejects(f.invoke('Client.call',{conference:true}),e=>e.code==='ERROR_WEB_CALL_CREATE'&&!JSON.stringify(e).includes('secret'));
+    f.sdk.callConference=()=>{const e=new Error('secret');e.name='NotAllowedError';throw e;};
+    await assert.rejects(f.invoke('Client.call',{conference:true}),e=>e.code==='ERROR_WEB_MEDIA_PERMISSION');
+  });
+  await test('new calls keep their own microphone choice after old call cleanup',async()=>{
+    const f=fixture();await f.invoke('Client.setWebMediaIntent',{sendAudio:false});await f.invoke('Client.call',{conference:true});
+    const oldTrack=f.sdk.makeAudioTrack();f.sdk.lastCall.fire('Connected');await f.invoke('Call.hangupCall',{callId:'test-call'});
+    await f.invoke('Client.setWebMediaIntent',{sendAudio:true});await f.invoke('Client.call',{conference:true});
+    assert.equal(f.sdk.makeAudioTrack().enabled,true);assert.equal(oldTrack.enabled,false);
   });
   await test('endpoint subscription delivers stream before actual video dimensions are reported',async()=>{
     const f=fixture();await f.invoke('Client.call',{number:'room',conference:true});
@@ -141,6 +212,14 @@ async function test(name,body){await body();console.log('PASS '+name);count++;}
     assert.equal(f.commands.at(-1)[0],'message');
     f.sdk.lastCall.fire('MessageReceived',{text:'{"type":"recording_started"}'});
     assert.equal(f.received.at(-1).data.message,'{"type":"recording_started"}');
+  });
+  await test('receiving video uses media renderers instead of deprecated showRemoteVideo',async()=>{
+    const f=fixture();await f.invoke('Client.call',{conference:true});const ep=new f.Endpoint();
+    f.sdk.lastCall.fire('EndpointAdded',{endpoint:ep});ep.fire('RemoteMediaAdded',{mediaRenderer:new f.Renderer('v','video',false)});
+    await f.invoke('Call.receiveVideoForCall',{callId:'test-call'});
+    assert.equal(f.commands.at(-1)[0],'enable');
+    ep.fire('MediaRenderDisabled',{mediaRenderer:{id:'v',kind:'video'},reason:'automatic'});
+    assert.equal(f.received.at(-1).data.reason,0);
   });
   await test('hangup pauses media, detaches microphone and cleans renderer elements',async()=>{
     const f=fixture();await f.invoke('Client.call',{number:'room',conference:true});const ep=new f.Endpoint();

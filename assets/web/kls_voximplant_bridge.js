@@ -6,7 +6,39 @@
   const calls = new Map(), streams = new Map(), renderers = new Map();
   let listener = null, initPromise = null, nextRenderer = 1;
   let config = {}, nextAudio = true, camera = {width: 480, height: 854, facingMode: 'user'};
-  let unlockButton = null;
+  let unlockButton = null, audioTransformInstalled = false;
+  const localAudioTracks = new Map();
+  function prepareAudioIntent() {
+    if (audioTransformInstalled) return;
+    // Install once, before callConference creates its asynchronous peer connection.
+    // attachRecordingDevice is deprecated and returns void in the pinned runtime.
+    client.audioMediaTrackTransform = track => {
+      const state = [...calls.values()].find(item => !item.closed);
+      track.enabled = state ? state.audioEnabled : nextAudio;
+      localAudioTracks.set(track, state);
+      return track;
+    };
+    audioTransformInstalled = true;
+  }
+  function applyAudioIntent(state) {
+    for (const [track, owner] of localAudioTracks) {
+      if (track.readyState === 'ended') localAudioTracks.delete(track);
+      else if (owner === state) track.enabled = state.audioEnabled;
+    }
+    // The pinned SDK returns a call before its peerConnection exists.
+    // Call mute/unmute only after Connected (or a completed ICE restart).
+    if (state.connected) {
+      if (state.audioEnabled) state.call.unmuteMicrophone();
+      else state.call.muteMicrophone();
+    }
+  }
+  function completeReconnect(state) {
+    if (!state.reconnecting || state.closed) return;
+    state.connected = true;
+    applyAudioIntent(state);
+    state.reconnecting = false;
+    callEvent(state, 'callReconnected');
+  }
   const prefix = 'plugins.voximplant.com/';
   const hidden = document.createElement('div');
   hidden.style.cssText = 'position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0;overflow:hidden;pointer-events:none';
@@ -50,6 +82,7 @@
       endpointPlace: ep.place || 0};
   }
   function registerStream(state, media, endpoint) {
+    if (state.closed) return;
     const id = media.id;
     if (streams.has(id)) return;
     const item = {media, state, endpoint, requested: true, addedAt: Date.now()};
@@ -104,9 +137,14 @@
     for (const media of ep.mediaRenderers || []) registerStream(state, media, ep);
   }
   function bindCall(call) {
-    const state = {call, id: call.id(), endpoints: new Map(), issues: {}, receiveIssues: new Map(), closed: false};
+    const state = {call, id: call.id(), endpoints: new Map(), issues: {}, receiveIssues: new Map(),
+      audioEnabled: nextAudio, connected: false, reconnecting: false, closed: false};
     calls.set(state.id, state);
     on(call, V.CallEvents, 'Connected', e => {
+      if (state.closed) return;
+      state.connected = true;
+      applyAudioIntent(state);
+      completeReconnect(state);
       callEvent(state, 'callConnected', {headers: e.headers || {}});
       for (const ep of call.getEndpoints()) attachEndpoint(state, ep);
       for (const media of V.Hardware.StreamManager.get().getLocalMediaRenderers()) registerStream(state, media, null);
@@ -123,7 +161,11 @@
     });
     on(call, V.CallEvents, 'MessageReceived', e => callEvent(state, 'messageReceived', {message: e.text || e.message || ''}));
     on(call, V.CallEvents, 'ProgressToneStop', () => callEvent(state, 'callAudioStarted'));
-    on(call, V.CallEvents, 'ICECompleted', () => callEvent(state, 'iceCompleted'));
+    on(call, V.CallEvents, 'ICECompleted', () => {
+      if (state.closed) return;
+      completeReconnect(state);
+      callEvent(state, 'iceCompleted');
+    });
     on(call, V.CallEvents, 'ICETimeout', () => callEvent(state, 'iceTimeout'));
     const quality = {CodecMismatch: 0, LocalVideoDegradation: 1, HighMediaLatency: 2,
       ICEDisconnected: 3, NoAudioSignal: 4, PacketLoss: 5};
@@ -138,6 +180,7 @@
       callEvent(state, event, data);
       for (const item of [...streams.values()]) if (item.state === state) removeStream(state, item.media, item.endpoint);
       calls.delete(state.id);
+      for (const [track, owner] of localAudioTracks) if (owner === state) localAudioTracks.delete(track);
       if (calls.size === 0) {
         V.Hardware.StreamManager.get().hideLocalVideo().catch(() => {});
         client.detachRecordingDevice();
@@ -230,19 +273,18 @@
       case 'Client.tokenRefresh': return auth(await client.tokenRefresh(args.username, args.refreshToken));
       case 'Client.call': {
         await settings();
-        const microphone = await client.attachRecordingDevice();
-        microphone.enabled = nextAudio;
+        prepareAudioIntent();
         const options = {number: args.number, video: {sendVideo: args.sendVideo, receiveVideo: args.receiveVideo},
           customData: args.customData || undefined, extraHeaders: args.extraHeaders || undefined,
           simulcast: args.enableSimulcast === true, H264first: args.videoCodec === 'VIVideoCodec.H264'};
         const state = bindCall(args.conference ? client.callConference(options) : client.call(options));
-        if (!nextAudio) state.call.muteMicrophone();
         return {callId: state.id};
       }
       case 'Call.hangupCall': await getCall(args).call.hangup(args.headers || {}); return null;
       case 'Call.sendAudioForCall': {
-        const call = getCall(args).call;
-        if (args.enable) call.unmuteMicrophone(); else call.muteMicrophone();
+        const state = getCall(args);
+        state.audioEnabled = args.enable === true;
+        applyAudioIntent(state);
         return null;
       }
       case 'Call.sendVideoForCall': {
@@ -257,7 +299,14 @@
       }
       case 'Call.sendMessageForCall': getCall(args).call.sendMessage(args.message); return null;
       case 'Call.getCallDuration': return Math.floor(getCall(args).call.getCallDuration() / 1000);
-      case 'Call.receiveVideoForCall': getCall(args).call.showRemoteVideo(true); return null;
+      case 'Call.receiveVideoForCall': {
+        const state = getCall(args);
+        // showRemoteVideo throws unconditionally in the pinned SDK (deprecated).
+        for (const item of streams.values()) if (item.state === state && !item.media.isLocal && item.media.kind !== 'audio') {
+          item.requested = true; item.media.enable();
+        }
+        return null;
+      }
       case 'Call.getCurrentQualityIssues': return receiveIssues(getCall(args));
       case 'Camera.setCameraResolution': camera.width = args.width; camera.height = args.height; if (initPromise) await settings(); return null;
       case 'Camera.selectCamera': camera.facingMode = args.cameraType === 0 ? 'environment' : 'user'; if (initPromise) await settings(); return null;
@@ -300,10 +349,23 @@
       default: throw {code: 'ERROR_WEB_UNSUPPORTED', message: 'Функция недоступна в браузере'};
     }
   }
-  const clientEvents = {ConnectionEstablished: 'connectionEstablished', ConnectionClosed: 'connectionClosed',
-    Reconnecting: 'reconnecting', Reconnected: 'reconnected'};
-  for (const [name, event] of Object.entries(clientEvents)) on(client, V.Events, name,
-    () => emit('connection_events', {event}));
+  for (const [name, event] of Object.entries({ConnectionEstablished: 'connectionEstablished', ConnectionClosed: 'connectionClosed'})) {
+    on(client, V.Events, name, () => emit('connection_events', {event}));
+  }
+  on(client, V.Events, 'Reconnecting', () => {
+    emit('connection_events', {event: 'reconnecting'});
+    for (const state of calls.values()) if (!state.closed && !state.reconnecting) {
+      state.connected = false; state.reconnecting = true;
+      callEvent(state, 'callReconnecting');
+    }
+  });
+  on(client, V.Events, 'Reconnected', () => {
+    const value = client.getClientState();
+    const loggedIn = value === 'LOGGED_IN' || value === 5;
+    emit('connection_events', {event: loggedIn ? 'reconnected' : 'connectionEstablished'});
+    // This event precedes the SDK's ICE restart. Report callReconnected only
+    // when the call's ICECompleted/Connected event confirms its completion.
+  });
   const manager = V.Hardware.StreamManager.get();
   on(manager, V.Hardware.HardwareEvents, 'MediaRendererAdded', e => {
     if (e.renderer.isLocal) for (const state of calls.values()) registerStream(state, e.renderer, null);
@@ -328,8 +390,29 @@
     },
     async invoke(method, encoded) {
       try {return JSON.stringify({result: await dispatch(method, JSON.parse(encoded))});}
-      catch (error) {return JSON.stringify({error: {code: error.code || 'ERROR_WEB_SDK',
-        message: 'Не удалось выполнить действие эфира в браузере'}});}
+      catch (error) {
+        const known = {
+          ERROR_TOKEN_EXPIRED: 'Истёк ключ входа в эфир', ERROR_AUTH: 'Не удалось войти в эфир',
+          ERROR_INVALID_CALL: 'Вызов уже завершён', ERROR_WEB_STATE: 'Неизвестное состояние подключения',
+          ERROR_INVALID_ARGUMENTS: 'Видеопоток недоступен', ERROR_WEB_UNSUPPORTED: 'Функция недоступна в браузере'
+        };
+        let code = Object.prototype.hasOwnProperty.call(known, error && error.code) ? error.code : null;
+        let message = code ? known[code] : null;
+        const mediaErrors = {
+          NotAllowedError: ['ERROR_WEB_MEDIA_PERMISSION', 'Разрешите сайту доступ к камере и микрофону'],
+          NotFoundError: ['ERROR_WEB_MEDIA_MISSING', 'Камера или микрофон недоступны'],
+          NotReadableError: ['ERROR_WEB_MEDIA_BUSY', 'Не удалось открыть камеру или микрофон'],
+          OverconstrainedError: ['ERROR_WEB_MEDIA_CONSTRAINTS', 'Камера не поддерживает выбранные параметры']
+        };
+        if (!code && Object.prototype.hasOwnProperty.call(mediaErrors, error && error.name)) [code, message] = mediaErrors[error.name];
+        if (!code) {
+          code = method === 'Client.call' ? 'ERROR_WEB_CALL_CREATE' :
+            method.startsWith('Camera.') ? 'ERROR_WEB_MEDIA_SETTINGS' : 'ERROR_WEB_SDK';
+          message = method === 'Client.call' ? 'Не удалось создать конференцию в браузере' : 'Не удалось выполнить действие эфира в браузере';
+        }
+        // Raw SDK exceptions may contain credentials, URLs or customData.
+        return JSON.stringify({error: {code, message}});
+      }
     }
   };
 })(globalThis);
