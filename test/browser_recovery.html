@@ -1,0 +1,48 @@
+<!doctype html><meta charset="utf-8"><title>Проверка восстановления браузерного эфира</title>
+<h1>Проверка восстановления видео</h1><p>Синтетическое видео и настоящий HTMLVideoElement. Камера, микрофон, сеть LTE и аккаунт не используются.</p>
+<div id="view" style="width:320px;height:180px"></div><pre id="result">Проверка…</pre>
+<script src="../assets/web/voximplant.min.js"></script>
+<script>
+const actualVox=VoxImplant;
+class Emitter{constructor(){this.handlers=new Map();}on(n,f){if(!this.handlers.has(n))this.handlers.set(n,[]);this.handlers.get(n).push(f);}fire(n,e={}){for(const f of this.handlers.get(n)||[])f(e);}}
+const manager=new Emitter();manager.getLocalMediaRenderers=()=>[];manager.hideLocalVideo=()=>Promise.resolve();
+const sdk=new Emitter();sdk.getClientState=()=> 'LOGGED_IN';sdk.detachRecordingDevice=()=>{};
+class TestCall extends Emitter{id(){return 'local-test-call';}getEndpoints(){return [];}muteMicrophone(){}unmuteMicrophone(){}hangup(){this.fire('Disconnected');}}
+sdk.callConference=()=>{sdk.call=new TestCall();return sdk.call;};
+globalThis.VoxImplant={getInstance:()=>sdk,CallEvents:actualVox.CallEvents,Events:actualVox.Events,EndpointEvents:actualVox.EndpointEvents,
+ Hardware:{StreamManager:{get:()=>manager},CameraManager:{get:()=>({setDefaultVideoSettings:async()=>{},setCallVideoSettings:async()=>{}})},HardwareEvents:actualVox.Hardware.HardwareEvents}};
+</script>
+<script src="../assets/web/kls_voximplant_bridge.js"></script>
+<script>
+(async()=>{
+ const results=[],events=[];let interval;
+ const check=(name,passed,details)=>{results.push({name,passed,details});if(!passed)throw new Error(name);};
+ const wait=ms=>new Promise(r=>setTimeout(r,ms));
+ const invoke=async(m,args={})=>{const value=JSON.parse(await KlsVoxWeb.invoke(m,JSON.stringify(args)));if(value.error)throw new Error(value.error.code);return value.result;};
+ KlsVoxWeb.listen(text=>events.push(JSON.parse(text)));
+ try{
+  const canvas=document.createElement('canvas');canvas.width=160;canvas.height=90;const ctx=canvas.getContext('2d');let n=0;canvas.style.cssText='width:160px;height:90px';document.body.append(canvas);
+  const stream=canvas.captureStream(0);const remote=stream.clone();
+  interval=setInterval(()=>{ctx.fillStyle=n++%2?'red':'blue';ctx.fillRect(0,0,160,90);stream.getVideoTracks()[0].requestFrame();},100);
+  await invoke('Client.call',{conference:true,sendVideo:false,receiveVideo:true});sdk.call.fire('Connected');
+  const ep=new Emitter();ep.id='local-test-peer';ep.mediaRenderers=[];sdk.call.fire('EndpointAdded',{endpoint:ep});
+  const element=document.createElement('video');let starts=0;
+  const media={id:'local-remote-video',kind:'video',isLocal:false,enabled:true,stream:remote,element,
+    render(parent){element.srcObject=remote;parent.append(element);},enable(){starts++;throw Error('Already enabled');}};
+  ep.fire('RemoteMediaAdded',{mediaRenderer:media});
+  const renderer=await invoke('VideoStream.addVideoRenderer',{streamId:media.id});const video=KlsVoxWeb.rendererElement(renderer.textureId);
+  document.getElementById('view').append(video);
+  for(let i=0;i<50&&video.videoWidth===0;i++)await wait(100);
+  check('muted synthetic remote video renders after DOM attachment',video.videoWidth===160&&video.videoHeight===90&&!video.paused);
+  for(let i=0;i<3;i++)await invoke('VideoStream.startReceivingRemoteVideoStream',{streamId:media.id});
+  check('active subscription is not enabled repeatedly',starts===0);
+  document.getElementById('view').removeChild(video);await wait(50);document.getElementById('view').append(video);await wait(100);
+  check('same video element plays after remount',!video.paused&&video.videoWidth===160);
+  media.stream=remote.clone();ep.fire('RemoteMediaUpdated',{mediaRenderer:media});await wait(300);
+  check('stream replacement resumes playback of the same view',video.srcObject===media.stream&&!video.paused);
+  media.stream.getTracks().forEach(t=>t.stop());
+  await invoke('Call.hangupCall',{callId:'local-test-call'});stream.getTracks().forEach(t=>t.stop());remote.getTracks().forEach(t=>t.stop());
+ }catch(error){results.push({name:'failure',passed:false,error:error.name+': '+error.message});}
+ finally{clearInterval(interval);document.getElementById('result').textContent=JSON.stringify(results,null,2);}
+})();
+</script>

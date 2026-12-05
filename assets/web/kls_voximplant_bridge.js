@@ -36,7 +36,7 @@
     }
   }
   function completeReconnect(state) {
-    if (!state.reconnecting || state.closed) return;
+    if (!state.reconnecting || state.closed || !state.signalingReady) return;
     state.connected = true;
     applyAudioIntent(state);
     state.reconnecting = false;
@@ -57,9 +57,28 @@
   function callEvent(state, event, data = {}) {
     emit('call_' + state.id, {event, ...data});
   }
+  const blockedAudio = new Set();
+  function activeSound(element) {
+    return !element.muted && element.srcObject &&
+      element.srcObject.getAudioTracks().some(track => track.readyState === 'live');
+  }
+  function refreshUnlock() {
+    for (const element of blockedAudio) if (!activeSound(element) || element.isConnected === false) blockedAudio.delete(element);
+    if (!blockedAudio.size && unlockButton) {unlockButton.remove(); unlockButton = null;}
+  }
   function play(element) {
-    const promise = element.play();
-    if (promise && promise.catch) promise.catch(showUnlock);
+    try {
+      const promise = element.play();
+      return Promise.resolve(promise).then(() => {blockedAudio.delete(element); refreshUnlock();}, error => {
+        // AbortError during stream replacement is not an autoplay permission.
+        if (error && error.name === 'NotAllowedError' && activeSound(element)) {
+          blockedAudio.add(element); showUnlock();
+        }
+      });
+    } catch (error) {
+      if (error && error.name === 'NotAllowedError' && activeSound(element)) {blockedAudio.add(element); showUnlock();}
+      return Promise.resolve();
+    }
   }
   function showUnlock() {
     if (unlockButton) return;
@@ -67,11 +86,48 @@
     button.textContent = 'Включить звук эфира';
     button.style.cssText = 'position:fixed;bottom:max(90px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);z-index:2147483647;padding:14px 20px;border:0;border-radius:18px;background:#7348ff;color:white;font:16px sans-serif';
     button.addEventListener('click', () => {
-      // Each play() runs directly in this user gesture, as required by Safari.
-      const results = [...document.querySelectorAll('[data-kls-vox-media]')].map(el => el.play());
-      Promise.all(results).then(() => {button.remove(); unlockButton = null;}, () => {});
+      refreshUnlock();
+      // Retry only live blocked audio, directly inside the Safari user gesture.
+      for (const element of [...blockedAudio]) play(element);
     });
     unlockButton = button; document.body.append(button);
+  }
+  function setReceiving(item, wanted) {
+    item.requested = wanted;
+    // SDK enable/disable are transitions, not idempotent setters.
+    if (item.media.enabled === wanted) return;
+    if (wanted) item.media.enable(); else item.media.disable();
+  }
+  function mediaCounters(stats) {
+    const counters = new Map(); let audio = 0, video = 0, frames = 0;
+    for (const [id, value] of Object.entries(stats.inbound || {})) {
+      if (!['audio', 'video'].includes(value.kind)) continue;
+      const bytes = Number(value.bytesReceived);
+      if (!Number.isFinite(bytes) || bytes < 0) continue;
+      counters.set(id, bytes);
+      if (value.kind === 'audio') audio += bytes;
+      else {video += bytes; frames += Number(value.framesDecoded) || 0;}
+    }
+    return {counters, audio, video, frames, transportBytes: Number(stats.connection && stats.connection.bytesReceived) || 0};
+  }
+  function observeStats(state, stats) {
+    if (state.closed) return;
+    const current = mediaCounters(stats);
+    state.latestStats = current;
+    if (!state.reconnecting || !state.signalingReady) return;
+    const before = state.recoveryBaseline;
+    state.recoveryBaseline = current;
+    // Two fresh snapshots after signaling returns. Absolute/ever-seen counters
+    // and a track's unmuted flag alone do not prove resumed incoming media.
+    const expectsIncoming = [...streams.values()].some(item => item.state === state && !item.media.isLocal && item.requested);
+    const advanced = before && [...current.counters].some(([id, bytes]) => before.counters.has(id) && bytes > before.counters.get(id));
+    const idleTransportAdvanced = before && !expectsIncoming && current.transportBytes > before.transportBytes;
+    if (advanced || idleTransportAdvanced) completeReconnect(state);
+  }
+  function attachRendererMedia(renderer, media) {
+    if (renderer.element.srcObject !== media.stream) {
+      renderer.element.srcObject = media.stream; play(renderer.element);
+    }
   }
   function prepareElement(element, local) {
     element.autoplay = true; element.playsInline = true;
@@ -111,6 +167,7 @@
     for (const [id, renderer] of renderers) if (renderer.streamId === media.id) {
       renderer.element.srcObject = null; renderer.element.remove(); renderers.delete(id);
     }
+    blockedAudio.delete(media.element); refreshUnlock();
     media.element.pause(); media.element.srcObject = null; media.element.remove();
   }
   function attachEndpoint(state, ep) {
@@ -122,7 +179,7 @@
     on(ep, V.EndpointEvents, 'RemoteMediaRemoved', e => removeStream(state, e.mediaRenderer, ep));
     on(ep, V.EndpointEvents, 'RemoteMediaUpdated', e => {
       const media = e.mediaRenderer;
-      for (const renderer of renderers.values()) if (renderer.streamId === media.id) renderer.element.srcObject = media.stream;
+      for (const renderer of renderers.values()) if (renderer.streamId === media.id) attachRendererMedia(renderer, media);
     });
     on(ep, V.EndpointEvents, 'MediaRenderEnabled', e => {
       const item = streams.get(e.mediaRenderer.id); if (item) item.requested = true;
@@ -141,11 +198,11 @@
   }
   function bindCall(call) {
     const state = {call, id: call.id(), endpoints: new Map(), issues: {}, receiveIssues: new Map(),
-      audioEnabled: nextAudio, connected: false, reconnecting: false, closed: false};
+      audioEnabled: nextAudio, connected: false, reconnecting: false, signalingReady: true, iceReady: false, recoveryBaseline: null, latestStats: null, closed: false};
     calls.set(state.id, state);
     on(call, V.CallEvents, 'Connected', e => {
       if (state.closed) return;
-      state.connected = true;
+      state.connected = true; state.signalingReady = true;
       applyAudioIntent(state);
       completeReconnect(state);
       callEvent(state, 'callConnected', {headers: e.headers || {}});
@@ -166,9 +223,11 @@
     on(call, V.CallEvents, 'ProgressToneStop', () => callEvent(state, 'callAudioStarted'));
     on(call, V.CallEvents, 'ICECompleted', () => {
       if (state.closed) return;
+      state.iceReady = true;
       completeReconnect(state);
       callEvent(state, 'iceCompleted');
     });
+    on(call, V.CallEvents, 'CallStatsReceived', e => observeStats(state, e.stats || {}));
     on(call, V.CallEvents, 'ICETimeout', () => callEvent(state, 'iceTimeout'));
     const quality = {CodecMismatch: 0, LocalVideoDegradation: 1, HighMediaLatency: 2,
       ICEDisconnected: 3, NoAudioSignal: 4, PacketLoss: 5};
@@ -203,7 +262,7 @@
       enableTrace: false, showDebugInfo: false, progressTone: false,
       node: V.ConnectionNode['NODE_' + String(args.node || 'Node3').replace('Node','')],
       ...(args.servers ? {serverIp: args.servers} : {}),
-      rtcStatsCollectionInterval: 5,
+      rtcStatsCollectionInterval: 5000,
       localVideoContainerId: hidden.id, remoteVideoContainerId: hidden.id,
       allowTurnForConferenceCalls: !!config.forceRelayTraffic});
     await initPromise;
@@ -306,11 +365,17 @@
         const state = getCall(args);
         // showRemoteVideo throws unconditionally in the pinned SDK (deprecated).
         for (const item of streams.values()) if (item.state === state && !item.media.isLocal && item.media.kind !== 'audio') {
-          item.requested = true; item.media.enable();
+          setReceiving(item, true);
         }
         return null;
       }
       case 'Call.getCurrentQualityIssues': return receiveIssues(getCall(args));
+      case 'Call.getWebMediaStatus': {
+        const state = getCall(args), stats = state.latestStats;
+        return {bridge: 'kls.6', reconnecting: state.reconnecting, signalingReady: state.signalingReady,
+          audioBytes: stats ? stats.audio : 0, videoBytes: stats ? stats.video : 0,
+          decodedVideoFrames: stats ? stats.frames : 0, blockedAudio: blockedAudio.size};
+      }
       case 'Camera.setCameraResolution': camera.width = args.width; camera.height = args.height; if (initPromise) await settings(); return null;
       case 'Camera.selectCamera': camera.facingMode = args.cameraType === 0 ? 'environment' : 'user'; if (initPromise) await settings(); return null;
       case 'AudioDevice.getAudioDevices': return [2];
@@ -324,7 +389,8 @@
         prepareElement(element, true); // Audio is played exactly once by SDK renderer.
         element.style.cssText = 'width:100%;height:100%;object-fit:contain;background:black';
         if (item.media.isLocal && camera.facingMode === 'user') element.style.transform = 'scaleX(-1)';
-        renderers.set(id, {element, streamId: args.streamId});
+        const renderer = {element, streamId: args.streamId, mounted: false};
+        renderers.set(id, renderer);
         function size() {emit('renderer_' + id, {event: 'resolutionChanged', width: element.videoWidth,
           height: element.videoHeight, aspectRatio: element.videoHeight ? element.videoWidth / element.videoHeight : 1,
           rotation: 0, textureId: id});}
@@ -340,8 +406,7 @@
       case 'VideoStream.stopReceivingRemoteVideoStream': {
         const item = streams.get(args.streamId);
         if (!item) throw {code: 'ERROR_INVALID_ARGUMENTS', message: 'Видеопоток недоступен'};
-        item.requested = method.includes('startReceiving');
-        if (item.requested) item.media.enable(); else item.media.disable();
+        setReceiving(item, method.includes('startReceiving'));
         return null;
       }
       case 'VideoStream.requestVideoSizeRemoteVideoStream': {
@@ -359,6 +424,7 @@
     emit('connection_events', {event: 'reconnecting'});
     for (const state of calls.values()) if (!state.closed && !state.reconnecting) {
       state.connected = false; state.reconnecting = true;
+      state.signalingReady = false; state.iceReady = false; state.recoveryBaseline = null;
       callEvent(state, 'callReconnecting');
     }
   });
@@ -366,8 +432,13 @@
     const value = client.getClientState();
     const loggedIn = value === 'LOGGED_IN' || value === 5;
     emit('connection_events', {event: loggedIn ? 'reconnected' : 'connectionEstablished'});
-    // This event precedes the SDK's ICE restart. Report callReconnected only
-    // when the call's ICECompleted/Connected event confirms its completion.
+    for (const state of calls.values()) if (state.reconnecting && !state.closed) {
+      state.signalingReady = loggedIn; state.recoveryBaseline = null;
+      if (state.iceReady) completeReconnect(state);
+    }
+    // Safari may stay ICE 'connected' forever without a new ICECompleted.
+    // Fresh incoming RTP counters can confirm
+    // restored media without pretending signaling alone proves it.
   });
   const manager = V.Hardware.StreamManager.get();
   on(manager, V.Hardware.HardwareEvents, 'MediaRendererAdded', e => {
@@ -377,8 +448,17 @@
     if (e.renderer.isLocal) for (const state of calls.values()) removeStream(state, e.renderer, null);
   });
   on(manager, V.Hardware.HardwareEvents, 'MediaRendererUpdated', e => {
-    for (const renderer of renderers.values()) if (renderer.streamId === e.renderer.id) renderer.element.srcObject = e.renderer.stream;
+    for (const renderer of renderers.values()) if (renderer.streamId === e.renderer.id) attachRendererMedia(renderer, e.renderer);
   });
+  if (typeof MutationObserver !== 'undefined') {
+    new MutationObserver(() => {
+      for (const renderer of renderers.values()) {
+        const mounted = renderer.element.isConnected;
+        if (mounted && !renderer.mounted) play(renderer.element);
+        renderer.mounted = mounted;
+      }
+    }).observe(document.body, {childList: true, subtree: true});
+  }
   root.KlsVoxWeb = {
     listen(callback) {listener = callback;},
     rendererElement(id) {return renderers.get(id).element;},

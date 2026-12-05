@@ -19,7 +19,7 @@ class Emitter {
 function fixture() {
   let now = 0;
   const events = new Proxy({}, {get: (_, key) => key});
-  const received = [], commands = [], elements = [];
+  const received = [], commands = [], elements = [], observers = [];
   class Element extends Emitter {
     constructor(tag) {super(); this.tagName = tag; this.style = {}; this.videoWidth = 320; this.videoHeight = 240; this.children = []; elements.push(this);}
     setAttribute() {}
@@ -39,10 +39,10 @@ function fixture() {
   class Renderer {
     constructor(id, kind, local) {this.id = id; this.kind = kind; this.isLocal = local; this.element = new Element(kind === 'audio' ? 'audio' : 'video');
       const track = {muted: false, readyState: 'live'};
-      this.track = track; this.stream = {getAudioTracks: () => kind === 'audio' ? [track] : [], getVideoTracks: () => kind !== 'audio' ? [track] : []};}
-    render(parent) {parent.append(this.element);}
-    enable() {commands.push(['enable', this.id]);}
-    disable() {commands.push(['disable', this.id]);}
+      this.track = track; this.enabled = true; this.stream = {getAudioTracks: () => kind === 'audio' ? [track] : [], getVideoTracks: () => kind !== 'audio' ? [track] : []};}
+    render(parent) {this.element.srcObject=this.stream;this.element.isConnected=true;parent.append(this.element);}
+    enable() {if (this.enabled) throw new Error('Cannot enable the media renderer due to the one is already enabled'); this.enabled=true; commands.push(['enable', this.id]);}
+    disable() {if (!this.enabled) throw new Error('already disabled'); this.enabled=false; commands.push(['disable', this.id]);}
     async requestVideoSize(w,h) {commands.push(['videoSize',w,h]);}
   }
   class Endpoint extends Emitter {
@@ -82,12 +82,13 @@ function fixture() {
     VoxImplant:{getInstance:()=>sdk,Events:events,CallEvents:events,EndpointEvents:events,
       ConnectionNode:{NODE_3:'NODE_3'},Hardware:{StreamManager:{get:()=>streamManager},
         CameraManager:{get:()=>camera},HardwareEvents:events}},
+    MutationObserver:class {constructor(callback){observers.push(callback);}observe(){}},
     Date:class extends Date {static now(){return now;}},Promise};
   vm.createContext(sandbox); vm.runInContext(bridge,sandbox);
   sandbox.KlsVoxWeb.listen(text=>received.push(JSON.parse(text)));
   async function invoke(method,args=null) {const result=JSON.parse(await sandbox.KlsVoxWeb.invoke(method,JSON.stringify(args)));if (result.error) throw result.error;return result.result;}
   return {invoke,sdk,commands,received,streamManager,Renderer,Endpoint,bridge:sandbox.KlsVoxWeb,
-    elapse:ms=>{now+=ms;},elements};
+    elapse:ms=>{now+=ms;},elements,mount:el=>{el.isConnected=true;observers.forEach(cb=>cb());},mutated:()=>observers.forEach(cb=>cb())};
 }
 let count=0;
 async function test(name,body){await body();console.log('PASS '+name);count++;}
@@ -235,7 +236,7 @@ async function test(name,body){await body();console.log('PASS '+name);count++;}
     const f=fixture();await f.invoke('Client.call',{conference:true});const ep=new f.Endpoint();
     f.sdk.lastCall.fire('EndpointAdded',{endpoint:ep});ep.fire('RemoteMediaAdded',{mediaRenderer:new f.Renderer('v','video',false)});
     await f.invoke('Call.receiveVideoForCall',{callId:'test-call'});
-    assert.equal(f.commands.at(-1)[0],'enable');
+    assert.equal(f.commands.filter(x=>x[0]==='enable').length,0);
     ep.fire('MediaRenderDisabled',{mediaRenderer:{id:'v',kind:'video'},reason:'automatic'});
     assert.equal(f.received.at(-1).data.reason,0);
   });
@@ -246,6 +247,76 @@ async function test(name,body){await body();console.log('PASS '+name);count++;}
     await f.invoke('Call.hangupCall',{callId:'test-call'});
     assert.equal(el.srcObject,null);assert.equal(media.element.paused,true);
     assert.ok(f.commands.some(x=>x[0]==='detachMic'));
+  });
+  await test('pinned vendor ICE connected does not emit the deprecated completed event',async()=>{
+    const events=[];
+    const source=vendor.slice(vendor.indexOf('onIceConnectionChange(){'),vendor.indexOf('async onRenegotiation(){'));
+    const actual=new Function('d','E','return ({'+source+'})')({},{});
+    actual.onIceConnectionChange.call({logger:{info(){}},impl:{iceConnectionState:'connected',connectionState:'connected'},_call:{dispatchEvent:e=>events.push(e)},iceTimer:null});
+    assert.ok(!events.some(e=>e.name==='ICECompleted'));assert.ok(events.some(e=>e.description==='connected'));
+  });
+  await test('Safari recovery clears the call watchdog state after new RTP without ICECompleted',async()=>{
+    const f=fixture();await f.invoke('Client.call',{conference:true});const call=f.sdk.lastCall;call.fire('Connected');
+    f.sdk.fire('Reconnecting');f.sdk.setTestState('LOGGED_IN');f.sdk.fire('Reconnected');
+    call.fire('CallStatsReceived',{stats:{inbound:{audio:{kind:'audio',bytesReceived:100}}}});
+    assert.ok(!f.received.some(e=>e.data.event==='callReconnected'));
+    call.fire('CallStatsReceived',{stats:{inbound:{audio:{kind:'audio',bytesReceived:200}}}});
+    assert.equal(f.received.filter(e=>e.data.event==='callReconnected').length,1);
+    call.fire('CallStatsReceived',{stats:{inbound:{audio:{kind:'audio',bytesReceived:300}}}});
+    assert.equal(f.received.filter(e=>e.data.event==='callReconnected').length,1);
+    assert.equal((await f.invoke('Call.getWebMediaStatus',{callId:'test-call'})).reconnecting,false);
+  });
+  await test('signaling restoration, absolute counters and unmuted tracks cannot fake media recovery',async()=>{
+    const f=fixture();await f.invoke('Client.call',{conference:true});const call=f.sdk.lastCall;call.fire('Connected');
+    f.sdk.fire('Reconnecting');f.sdk.setTestState('LOGGED_IN');f.sdk.fire('Reconnected');
+    for(let i=0;i<5;i++)call.fire('CallStatsReceived',{stats:{inbound:{video:{kind:'video',bytesReceived:10000,framesDecoded:50}}}});
+    assert.ok(!f.received.some(e=>e.data.event==='callReconnected'));
+    assert.equal((await f.invoke('Call.getWebMediaStatus',{callId:'test-call'})).reconnecting,true);
+  });
+  await test('media from before signaling returns does not complete the new reconnect',async()=>{
+    const f=fixture();await f.invoke('Client.call',{conference:true});const call=f.sdk.lastCall;call.fire('Connected');
+    f.sdk.fire('Reconnecting');call.fire('CallStatsReceived',{stats:{inbound:{a:{kind:'audio',bytesReceived:100}}}});
+    call.fire('CallStatsReceived',{stats:{inbound:{a:{kind:'audio',bytesReceived:200}}}});
+    f.sdk.setTestState('LOGGED_IN');f.sdk.fire('Reconnected');
+    call.fire('CallStatsReceived',{stats:{inbound:{a:{kind:'audio',bytesReceived:200}}}});
+    assert.ok(!f.received.some(e=>e.data.event==='callReconnected'));
+  });
+  await test('repeated restore attempts form separate bounded recovery episodes',async()=>{
+    const f=fixture();await f.invoke('Client.call',{conference:true});const call=f.sdk.lastCall;call.fire('Connected');
+    for(let n=0;n<3;n++){
+      f.sdk.fire('Reconnecting');f.sdk.setTestState('LOGGED_IN');f.sdk.fire('Reconnected');
+      call.fire('CallStatsReceived',{stats:{inbound:{a:{kind:'audio',bytesReceived:n*1000}}}});
+      call.fire('CallStatsReceived',{stats:{inbound:{a:{kind:'audio',bytesReceived:n*1000+100}}}});
+    }
+    assert.equal(f.received.filter(e=>e.data.event==='callReconnected').length,3);
+  });
+  await test('already enabled and already disabled subscriptions are idempotent',async()=>{
+    const f=fixture();await f.invoke('Client.call',{conference:true});const ep=new f.Endpoint(),media=new f.Renderer('v','video',false);
+    f.sdk.lastCall.fire('EndpointAdded',{endpoint:ep});ep.fire('RemoteMediaAdded',{mediaRenderer:media});
+    for(let i=0;i<3;i++)await f.invoke('VideoStream.startReceivingRemoteVideoStream',{streamId:'v'});
+    assert.equal(f.commands.filter(x=>x[0]==='enable').length,0);
+    for(let i=0;i<3;i++)await f.invoke('VideoStream.stopReceivingRemoteVideoStream',{streamId:'v'});
+    assert.equal(f.commands.filter(x=>x[0]==='disable').length,1);
+  });
+  await test('RTC reporting uses milliseconds rather than a 5 ms interval',async()=>{
+    const f=fixture();await f.invoke('Client.connect',{node:'Node3'});
+    assert.equal(f.commands.find(x=>x[0]==='init')[1].rtcStatsCollectionInterval,5000);
+  });
+  await test('audio unlock retries live blocked sound independently of aborted video playback',async()=>{
+    const f=fixture();await f.invoke('Client.call',{conference:true});const ep=new f.Endpoint();f.sdk.lastCall.fire('EndpointAdded',{endpoint:ep});
+    const sound=new f.Renderer('a','audio',false);sound.element.play=()=>Promise.reject({name:'NotAllowedError'});
+    ep.fire('RemoteMediaAdded',{mediaRenderer:sound});await new Promise(r=>setImmediate(r));
+    const button=f.elements.find(e=>e.tagName==='button'&&!e.removed);assert.ok(button);
+    const video=new f.Renderer('v','video',false);video.element.play=()=>Promise.reject({name:'AbortError'});ep.fire('RemoteMediaAdded',{mediaRenderer:video});
+    sound.element.play=()=>Promise.resolve();button.fire('click');await new Promise(r=>setImmediate(r));assert.equal(button.removed,true);
+  });
+  await test('video remount and stream replacement restart playback of the same view',async()=>{
+    const f=fixture();await f.invoke('Client.call',{conference:true});const ep=new f.Endpoint(),media=new f.Renderer('v','video',false);
+    f.sdk.lastCall.fire('EndpointAdded',{endpoint:ep});ep.fire('RemoteMediaAdded',{mediaRenderer:media});
+    const data=await f.invoke('VideoStream.addVideoRenderer',{streamId:'v'});const el=f.bridge.rendererElement(data.textureId);let played=0;el.play=()=>{played++;return Promise.resolve();};
+    f.mount(el);assert.equal(played,1);
+    el.isConnected=false;f.mutated();f.mount(el);assert.equal(played,2);
+    media.stream={getAudioTracks:()=>[],getVideoTracks:()=>[media.track]};ep.fire('RemoteMediaUpdated',{mediaRenderer:media});assert.equal(played,3);
   });
   console.log(count+' web adapter behavior checks passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});
