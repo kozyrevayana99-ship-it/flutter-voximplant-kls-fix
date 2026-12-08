@@ -1,0 +1,1 @@
+library kls_web_push_assets;
