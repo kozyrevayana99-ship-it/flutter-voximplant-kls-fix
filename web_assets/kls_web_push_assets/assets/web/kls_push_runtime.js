@@ -4,14 +4,40 @@
 const workerDirectory='/assets/packages/kls_web_push_assets/assets/web/';
 const workerPath=workerDirectory+'kls_push_worker.js';
 
+// navigator.serviceWorker.ready watches the page's matching registration,
+// which could be Flutter's unrelated root worker. Wait for this exact scope.
+async function waitForDedicatedActivation(registration, env) {
+  const active=()=>registration.active?.state==='activated';
+  if(active())return true;
+  return new Promise(resolve=>{
+    let timer, tracked=new Set(), done=false;
+    const finish=(ok)=>{
+      if(done)return;
+      done=true;
+      (env.clearTimeout??clearTimeout)(timer);
+      registration.removeEventListener('updatefound',check);
+      for(const worker of tracked)worker.removeEventListener('statechange',check);
+      tracked.clear();
+      resolve(ok);
+    };
+    function check(){
+      if(active()){finish(true);return;}
+      for(const worker of [registration.active,registration.installing,registration.waiting]){
+        if(worker&&!tracked.has(worker)){tracked.add(worker);worker.addEventListener('statechange',check);}
+      }
+    }
+    registration.addEventListener('updatefound',check);
+    timer=(env.setTimeout??setTimeout)(()=>finish(active()),3500);
+    check();
+  });
+}
+
 async function resolvePushManager(env) {
   const iOS=/iPhone|iPad|iPod/.test(env.navigator?.userAgent??'');
   const installed=env.navigator?.standalone===true||env.matchMedia?.('(display-mode: standalone)').matches===true;
   if(!env.isSecureContext)return {error:'https_required'};
   if(iOS&&!installed)return {error:'install_home_screen'};
   if(env.Notification?.permission==='denied')return {error:'permission_denied'};
-  if(installed&&typeof env.pushManager?.getSubscription==='function'&&typeof env.pushManager?.subscribe==='function')
-    return {manager:env.pushManager};
   if(!env.navigator?.serviceWorker||!env.PushManager)return {error:'push_unsupported'};
   const root=env.location.origin;
   const script=new URL(workerPath,root);const scope=new URL(workerDirectory,root);
@@ -21,6 +47,7 @@ async function resolvePushManager(env) {
     if(!status.ok||!/(text|application)\/(javascript|ecmascript)\b/i.test(type))return {error:'push_worker_not_deployed'};
     const registration=await env.navigator.serviceWorker.register(script.href,{scope:scope.href,updateViaCache:'none'});
     if(registration.scope!==scope.href||!registration.pushManager)return {error:'push_worker_scope'};
+    if(!await waitForDedicatedActivation(registration,env))return {error:'push_worker_not_active'};
     return {manager:registration.pushManager,registration};
   } catch {return {error:'push_worker_unavailable'};}
 }
