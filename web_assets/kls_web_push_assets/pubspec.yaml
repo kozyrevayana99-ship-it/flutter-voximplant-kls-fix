@@ -10,3 +10,4 @@ dependencies:
 flutter:
   assets:
     - assets/web/kls_push_worker.js
+    - assets/web/kls_push_runtime.js
