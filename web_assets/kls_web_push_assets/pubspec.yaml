@@ -1,0 +1,12 @@
+name: kls_web_push_assets
+description: Browser assets for the web notification channel.
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: ">=3.0.0 <4.0.0"
+dependencies:
+  flutter:
+    sdk: flutter
+flutter:
+  assets:
+    - assets/web/kls_push_worker.js
