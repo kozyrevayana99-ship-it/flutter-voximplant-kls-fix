@@ -234,9 +234,46 @@ function attachKlsWebBootstrap(env, {timeout=8000}={}) {
   }};
 }
 
+// Local icon badge bridge. Flutter publishes only an absolute count, never
+// account IDs, tokens, or chat contents. The DOM value is not persisted.
+// A missing value means the server count is not known yet: leave the badge alone.
+function attachUnreadBadge(env) {
+  const root=env.document.documentElement;
+  const nav=env.navigator;
+  const attribute='data-kls-unread-badge';
+  const eventName='kls-unread-badge';
+  let revision=0;
+  let queue=Promise.resolve();
+  function sync() {
+    const raw=root.getAttribute(attribute);
+    if(typeof raw!=='string'||!/^(0|[1-9][0-9]{0,9})$/.test(raw))return;
+    const count=Number(raw);
+    if(!Number.isSafeInteger(count)||count>2147483647)return;
+    const current=++revision;
+    queue=queue.then(async()=>{
+      if(current!==revision)return;
+      try {
+        if(count===0&&typeof nav?.clearAppBadge==='function') {
+          await nav.clearAppBadge();
+        } else if(typeof nav?.setAppBadge==='function') {
+          await nav.setAppBadge(count);
+        }
+      } catch (_) {
+        // Unsupported or denied badge access must not affect push or login.
+      }
+    });
+  }
+  env.addEventListener(eventName,event=>{
+    if(event.target===env)sync();
+  });
+  // Covers a verified count published before this runtime finished loading.
+  sync();
+}
+
 if (!window.isSecureContext || window !== window.top) return;
 const rootElement=document.documentElement;
 if (rootElement.getAttribute('data-kls-web-push-runtime')==='ready') return;
 rootElement.setAttribute('data-kls-web-push-runtime','ready');
+attachUnreadBadge(window);
 attachKlsWebBootstrap(window);
 })();
