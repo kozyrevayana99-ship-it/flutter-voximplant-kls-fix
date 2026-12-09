@@ -176,6 +176,106 @@ function registrationContract(applicationServerKey, request) {
 }
 
 
+// Leave the confirmed V3 path dormant. Off retains the existing browser bridge.
+const KLS_CHAT_ADDRESS_V3 = false;
+const validBinding = s => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s);
+const validRoute = value => value && typeof value.roomId === 'string' &&
+  /^[A-Za-z0-9._:-]{1,512}$/.test(value.roomId) && typeof value.eventId === 'string' &&
+  /^[a-f0-9]{32}$/.test(value.eventId);
+
+function workerRouteRequest(env, worker, op, binding) {
+  return new Promise(resolve => {
+    const channel = new env.MessageChannel();
+    let finished = false;
+    function done(value) {
+      if (finished) return;
+      finished = true;
+      env.clearTimeout(timer);
+      channel.port1.close();
+      resolve(value);
+    }
+    const timer = env.setTimeout(() => done(null), 2000);
+    channel.port1.onmessage = event => done(event.data);
+    try { worker.postMessage({type:'kls-route-v3',op,binding}, [channel.port2]); }
+    catch (_) { done(null); }
+  });
+}
+
+function createRouteBridge(env, request, isCurrent) {
+  let link, readyScope, busy = false, rerun = false;
+  function reset() {
+    // Drop local state immediately. Never revoke the actual subscription here.
+    const previous = link;
+    link = undefined;
+    readyScope = undefined;
+    if (previous?.binding) void workerRouteRequest(env, previous.worker, 'forget', previous.binding);
+  }
+  async function connect(scope) {
+    if (!KLS_CHAT_ADDRESS_V3 || !env.MessageChannel || !isCurrent(scope)) return;
+    try {
+      const expected = new URL(workerDirectory, env.location.origin).href;
+      const registration = await env.navigator.serviceWorker.getRegistration(expected);
+      if (!isCurrent(scope) || registration?.scope !== expected || !registration.active) return;
+      link = {scope, registration, worker:registration.active};
+      await drain();
+    } catch (_) { /* Generic chat list still works. */ }
+  }
+  async function drain() {
+    if (!link || readyScope !== link.scope || env.document.visibilityState !== 'visible') return;
+    if (busy) { rerun = true; return; }
+    busy = true;
+    const source = link;
+    const current = () => source === link && readyScope === source.scope && isCurrent(source.scope) &&
+      env.document.visibilityState === 'visible';
+    try {
+      if (!current() || !await workerRouteRequest(env, source.worker, 'has_pending') || !current()) return;
+      const sub = await source.registration.pushManager.getSubscription();
+      if (!sub || !current()) return;
+      // Exact subscription endpoint and fresh authority, via existing Dart API
+      // bridge. No auth, UID or reusable session identifier reaches the worker.
+      const reply = await request({action:'web_push_status', endpoint:sub.endpoint,
+        registration_binding:true}, source.scope);
+      if (!current() || reply?.status !== 200 || reply.data?.success !== true ||
+          !validBinding(reply.data?.registration_binding)) return;
+      const binding = reply.data.registration_binding;
+      source.binding = binding;
+      const route = await workerRouteRequest(env, source.worker, 'claim', binding);
+      if (!current() || !validRoute(route)) return;
+      env.dispatchEvent(new env.CustomEvent('kls-web-push-open', {detail:JSON.stringify({
+        scope:source.scope,roomId:route.roomId,eventId:route.eventId
+      })}));
+    } catch (_) { /* No address on storage/network/worker errors. */ }
+    finally {
+      busy = false;
+      if (rerun) { rerun = false; void drain(); }
+    }
+  }
+  function wake(event) {
+    if (link && event.source === link.worker && event.data?.type === 'kls-route-v3-pending') void drain();
+  }
+  function pageReady(event) {
+    if (event.target !== env || typeof event.detail !== 'string' || !isCurrent(event.detail)) return;
+    readyScope = event.detail;
+    void drain();
+  }
+  function visible() {
+    if (env.document.visibilityState === 'visible') void drain();
+  }
+  if (KLS_CHAT_ADDRESS_V3) {
+    env.navigator.serviceWorker?.addEventListener('message', wake);
+    env.addEventListener('kls-web-push-route-ready', pageReady);
+    env.document.addEventListener('visibilitychange', visible);
+  }
+  return {connect,reset,dispose() {
+    reset();
+    if (KLS_CHAT_ADDRESS_V3) {
+      env.navigator.serviceWorker?.removeEventListener('message', wake);
+      env.removeEventListener('kls-web-push-route-ready', pageReady);
+      env.document.removeEventListener('visibilitychange', visible);
+    }
+  }};
+}
+
 // The Flutter widget dispatches JSON requests/replies but sends auth itself.
 // The browser runtime only manages this installation and never receives the
 // login token. No permission request merely because the owner opened a page.
@@ -183,9 +283,11 @@ function attachKlsWebBootstrap(env, {timeout=8000}={}) {
   const ui=createWebUiBridge(env);
   const pending=new Map();
   let active='', generation=0;
+  const routes=createRouteBridge(env,request,scope=>active===scope);
   function reset(){
     generation++;
     active='';
+    routes.reset();
     for(const cancel of [...pending.values()]) cancel();
     ui.reset();
   }
@@ -221,6 +323,7 @@ function attachKlsWebBootstrap(env, {timeout=8000}={}) {
     const config=await request({action:'web_push_config'},scope);
     if(token!==generation||scope!==active||config?.status!==200||config.data?.success!==true)return;
     await ui.bind(registrationContract(config.data.application_server_key,(body)=>request(body,scope)));
+    if(token===generation&&active===scope)await routes.connect(scope);
   }
   function disconnect(event){if(event.target===env&&event.detail===active)reset();}
   env.addEventListener('kls-web-push-connect',connect);
@@ -229,6 +332,7 @@ function attachKlsWebBootstrap(env, {timeout=8000}={}) {
   return {dispose(){
     reset();
     ui.dispose();
+    routes.dispose();
     env.removeEventListener('kls-web-push-connect',connect);
     env.removeEventListener('kls-web-push-disconnect',disconnect);
   }};
